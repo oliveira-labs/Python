@@ -1,0 +1,103 @@
+import pandas as pd
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.options import Options
+import json
+import time
+import os
+import re
+
+arquivo_original = r"C:\Users\olive\Documents\Kevin_Dados\Dados\Lucro Real.csv"
+arquivo_final = r"C:\Users\olive\Documents\Kevin_Dados\Dados\Lucro_Real_Completo.csv"
+colunas = ["cnpj", "razao_social", "situacao_cadastral", "cnae_principal", "capital_social", "uf", "municipio", "bairro", "logradouro"]
+
+def formatar_cnpj(cnpj_str):
+    cnpj = cnpj_str.zfill(14)
+    return f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:14]}"
+
+def desmascarar_cnpj(cnpj):
+    # Remove qualquer caractere que não seja dígito
+    return re.sub(r'\D', '', str(cnpj)).zfill(14)
+
+# Carregar e filtrar somente ANO 2023 (ajuste o nome da coluna se necessário)
+df_base = pd.read_csv(arquivo_original, sep=",", dtype=str, low_memory=False)
+df_2023 = df_base[df_base['ano'] == '2023']
+
+# Gerar lista de CNPJs a consultar a partir do filtro
+lista_cnpjs = df_2023['cnpj'].astype(str).str.replace(r'[.\-\/]', '', regex=True).str.zfill(14).tolist()
+
+# Checkpoint dos CNPJs processados (números, com ou sem máscara)
+processados = set()
+if os.path.exists(arquivo_final):
+    try:
+        df_processados = pd.read_csv(arquivo_final, usecols=["cnpj"], dtype=str, encoding="utf-8-sig", sep=";")
+        processados = set(df_processados['cnpj'].apply(desmascarar_cnpj))
+    except Exception as e:
+        print(f"Erro ao ler arquivo de resultados: {e}")
+
+lista_cnpjs_faltantes = [c for c in lista_cnpjs if desmascarar_cnpj(c) not in processados]
+
+def consulta_receitaws(cnpj, driver):
+    url = f"https://www.receitaws.com.br/v1/cnpj/{cnpj}"  # só números!
+    driver.get(url)
+    time.sleep(2)
+    try:
+        resultado = driver.find_element(By.TAG_NAME, 'pre').text
+        if not resultado.strip():
+            raise ValueError("Resposta vazia da API")
+        d = json.loads(resultado)
+        return {
+            "cnpj": formatar_cnpj(str(cnpj)),  # sempre BR formatado
+            "razao_social": d.get("nome", None),
+            "situacao_cadastral": d.get("situacao", None),
+            "cnae_principal": d.get("atividade_principal", [{}])[0].get("text", None) if d.get("atividade_principal") else None,
+            "capital_social": d.get("capital_social", None),
+            "uf": d.get("uf", None),
+            "municipio": d.get("municipio", None),
+            "bairro": d.get("bairro", None),
+            "logradouro": d.get("logradouro", None)
+        }
+    except Exception as e:
+        print(f"CNPJ {formatar_cnpj(str(cnpj))} erro: {e}")
+        return {
+            "cnpj": formatar_cnpj(str(cnpj)),
+            "razao_social": None,
+            "situacao_cadastral": None,
+            "cnae_principal": None,
+            "capital_social": None,
+            "uf": None,
+            "municipio": None,
+            "bairro": None,
+            "logradouro": None
+        }
+
+options = Options()
+options.add_argument("--headless")
+driver = webdriver.Chrome(options=options)
+
+batch_size = 3  # Respeite sempre o limite!
+total_lotes = len(lista_cnpjs_faltantes) // batch_size + int(len(lista_cnpjs_faltantes) % batch_size > 0)
+
+for lote in range(total_lotes):
+    resultados = []
+    inicio = lote * batch_size
+    fim = min((lote + 1) * batch_size, len(lista_cnpjs_faltantes))
+    print(f"Processando lote {lote + 1}/{total_lotes} (CNPJs {inicio}-{fim-1})")
+
+    for i in range(inicio, fim):
+        cnpj = lista_cnpjs_faltantes[i]
+        dados = consulta_receitaws(cnpj, driver)
+        resultados.append(dados)
+
+    df_lote = pd.DataFrame(resultados, columns=colunas)
+
+    # Salvar em CSV: UTF-8 BOM, separador ;
+    if not os.path.exists(arquivo_final):
+        df_lote.to_csv(arquivo_final, index=False, encoding="utf-8-sig", sep=";")
+    else:
+        df_lote.to_csv(arquivo_final, index=False, encoding="utf-8-sig", sep=";", mode="a", header=False)
+    print(f"Lote {lote+1} salvo em '{arquivo_final}'. Pausando por 61 segundos...")
+    time.sleep(61)
+
+driver.quit()
+print("Processamento concluído. Reinicie quantas vezes quiser: só processa CNPJs do ANO 2023 ainda não salvos!")
